@@ -7,7 +7,7 @@ import sys
 import webbrowser
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Optional, Sequence, Union
+from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Union
 
 import json
 import yaml
@@ -100,7 +100,13 @@ def _resolve_checkpoint(
     return {"run_dir": run_dir, "ckpt_file": ckpt_file, "config_path": cfg_path}
 
 
-def _preprocess_dicom_zip(zip_path: Path, staging_dir: Path, group_name: str) -> str:
+def _preprocess_dicom_zip(
+    zip_path: Path,
+    staging_dir: Path,
+    group_name: str,
+    annotation_dir: Optional[Path] = None,
+    segment_map: Optional[Mapping[str, str]] = None,
+) -> str:
     _import_dicom_mapper()
     from dicom_mapper.cli.pipeline import _process_single_vendor_zip
     from dicom_mapper.io.export import PNGExporter
@@ -118,9 +124,14 @@ def _preprocess_dicom_zip(zip_path: Path, staging_dir: Path, group_name: str) ->
         group_name=group_name,
         resampler=resampler,
         exporter=exporter,
+        annotation_dir=annotation_dir,
+        segment_map=segment_map,
     )
     if not ok:
-        raise RuntimeError(f"DICOM preprocessing failed for {zip_path}")
+        raise RuntimeError(
+            f"DICOM preprocessing failed for {zip_path} "
+            "(no DICOMDIR or no axial T2 series; see the dicom_mapper log)"
+        )
     return case_name
 
 
@@ -209,6 +220,8 @@ def run_dicom_segmentation(
     threshold: Optional[float] = None,
     group_name: str = "case_auto",
     open_browser: bool = False,
+    annotation_dir: Optional[Union[str, Path]] = None,
+    segment_map: Optional[Mapping[str, str]] = None,
 ) -> Dict[str, Any]:
     """Run the full DICOM → segmentation → HTML report pipeline.
 
@@ -231,7 +244,16 @@ def run_dicom_segmentation(
         and the target sweep collapses to this one value (slider disabled).
     group_name : subdirectory name under staging/ used to scope the auto-preprocessed case.
     open_browser : if True, open ``report.html`` in the default browser after inference.
+    annotation_dir : optional directory of this case's annotation files. Its masks
+        replace the zero ground truth, so the report draws them as GT contours.
+        Formats, segment naming and the contract are defined by
+        ``dicom_mapper.io.annotations.load_case_masks``; a contract violation raises.
+    segment_map : optional ``{segment name: "prostate"|"target"|"ignore"}`` override,
+        forwarded to ``load_case_masks``. Requires ``annotation_dir``.
     """
+
+    if segment_map is not None and annotation_dir is None:
+        raise ValueError("segment_map requires annotation_dir")
 
     zip_path = Path(zip_path)
     output_dir = Path(output_dir)
@@ -243,7 +265,13 @@ def run_dicom_segmentation(
     ckpt = _resolve_checkpoint(checkpoint_path, resolved_config_path)
 
     staging_dir = output_dir / "_aligned"
-    case_name = _preprocess_dicom_zip(zip_path, staging_dir, group_name)
+    case_name = _preprocess_dicom_zip(
+        zip_path,
+        staging_dir,
+        group_name,
+        annotation_dir=None if annotation_dir is None else Path(annotation_dir),
+        segment_map=segment_map,
+    )
     case_id = f"{group_name}/{case_name}"
 
     metadata_path = _build_metadata(staging_dir, group_name, case_name)
@@ -429,6 +457,8 @@ def run_dicom_segmentation_batch(
     threshold: Optional[float] = None,
     group_name: str = "case_auto",
     continue_on_error: bool = True,
+    annotations_dir: Optional[Union[str, Path]] = None,
+    segment_map: Optional[Mapping[str, str]] = None,
 ) -> Dict[str, Any]:
     """Run `run_dicom_segmentation` over multiple DICOM zips.
 
@@ -441,8 +471,18 @@ def run_dicom_segmentation_batch(
     output_dir : each case writes into `output_dir/<case_stem>/`; an `index.html` linking to all
         per-case reports is written at the top level.
     continue_on_error : if True (default), a failed case is captured in `errors` and the batch
-        keeps going. If False, the first exception propagates.
+        keeps going. If False, the first exception propagates. An annotation contract
+        error is a per-case failure like any other.
+    annotations_dir : optional root with one sub-directory per zip, named after the zip
+        stem (``annotations_dir/<zip stem>/``), each passed as that case's
+        ``annotation_dir``. Every zip needs its sub-directory (an empty one means
+        "annotated, nothing found"); a missing one raises before any case runs,
+        regardless of ``continue_on_error``.
+    segment_map : forwarded to every case. Requires ``annotations_dir``.
     """
+
+    if segment_map is not None and annotations_dir is None:
+        raise ValueError("segment_map requires annotations_dir")
 
     output_dir = Path(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -450,6 +490,18 @@ def run_dicom_segmentation_batch(
     zips = _collect_zip_paths(zip_paths)
     results: List[Dict[str, Any]] = []
     errors: List[Dict[str, Any]] = []
+
+    # Mirrors dicom_mapper's `process-vendor --annotations-dir`: with annotations
+    # requested, an unannotated zip would be indistinguishable from an annotated negative.
+    annotation_dirs: Dict[Path, Optional[Path]] = {
+        z: None if annotations_dir is None else Path(annotations_dir) / z.stem for z in zips
+    }
+    missing = [z.name for z, d in annotation_dirs.items() if d is not None and not d.is_dir()]
+    if missing:
+        raise FileNotFoundError(
+            f"annotations_dir {annotations_dir} needs a sub-directory named after each "
+            f"zip stem; missing for: {', '.join(missing)}"
+        )
 
     ckpt = _resolve_checkpoint(checkpoint_path, resolved_config_path)
 
@@ -467,6 +519,8 @@ def run_dicom_segmentation_batch(
                 default_target_threshold=default_target_threshold,
                 threshold=threshold,
                 group_name=group_name,
+                annotation_dir=annotation_dirs[zip_path],
+                segment_map=segment_map,
             )
             results.append(r)
         except Exception as exc:

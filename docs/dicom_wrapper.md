@@ -69,6 +69,26 @@ Batch-specific behaviour:
 
 Returned dict: `output_dir`, `index_html`, `num_ok`, `num_failed`, `results` (list of per-case dicts matching `run_dicom_segmentation`'s return value), `errors` (list of `{zip, error}` for failed cases).
 
+## Annotations (Ground Truth on Vendor Cases)
+
+Pass a radiologist's annotation to get its contours drawn next to the prediction. The masks replace the zero masks in the staged case, and the report then shows the green/cyan GT contours and the **show ground truth** toggle (see [HTML Report](#html-report)).
+
+```python
+result = run_dicom_segmentation(
+    zip_path=".../SIEMENS MAGNETOM PRISMA 3T GL8.zip",
+    checkpoint_path="checkpoints/...",
+    output_dir="/tmp/mri_wrapper_gt",
+    annotation_dir="/data/annotations/SIEMENS MAGNETOM PRISMA 3T GL8",
+    segment_map={"Segment_1": "prostate", "Segment_2": "target"},  # optional
+)
+```
+
+- `annotation_dir`: directory holding this case's annotation files. Accepted formats, how segment names map to the prostate/target masks, and the contract (what raises) are defined in the sibling repo's `dicom_mapper/io/annotations.py` (`load_case_masks`, `_READERS`). An empty directory means "annotated, nothing found".
+- `segment_map`: optional `{segment name: "prostate" | "target" | "ignore"}` override, e.g. for Slicer's default `Segment_1` names. Requires `annotation_dir`. To use the CLI string form (`"Segment_1=prostate,Segment_2=target"`), parse it with `dicom_mapper.io.annotations.parse_segment_map`.
+- An annotation contract error raises from `run_dicom_segmentation` before any case output is written.
+
+Batch: `run_dicom_segmentation_batch(..., annotations_dir=ROOT, segment_map=...)` expects one sub-directory per zip, named after the zip stem (`ROOT/<zip stem>/`), the same layout as `dicom_mapper process-vendor --annotations-dir`. Every zip needs its sub-directory; a missing one raises before any case runs, whatever `continue_on_error` is (mixed annotated/unannotated batches are not supported). An annotation contract error in one case is that case's failure: a red row in `index.html` with `continue_on_error=True`.
+
 ## Function Signature
 
 ```python
@@ -80,6 +100,8 @@ run_dicom_segmentation(
     resolved_config_path=None,
     threshold=None,
     group_name="case_auto",
+    annotation_dir=None,
+    segment_map=None,
 )
 ```
 
@@ -92,6 +114,7 @@ run_dicom_segmentation(
 - `default_target_threshold`: initial slider position, and the threshold used to populate `target_slices` in the returned dict and the batch `index.html`. Defaults to `summary.best_val_metrics.threshold_sweep_target_best_threshold` from the checkpoint's `run_summary.json` (falls back to `min(target_thresholds)`).
 - `threshold`: legacy single-threshold override. If given, it is applied to both classes and the sweep collapses to that one value (slider disabled).
 - `group_name`: subdirectory name under `_aligned/` used to scope this auto-preprocessed case. The synthesised `case_id` becomes `"{group_name}/{case_name}"`.
+- `annotation_dir`, `segment_map`: optional ground truth, see [Annotations](#annotations-ground-truth-on-vendor-cases).
 
 ### Why the target sweep
 
@@ -113,8 +136,8 @@ This checkpoint's training `threshold_sweep` picked `0.1` as the best target thr
       t2/NNNN.png
       adc/NNNN.png
       calc/NNNN.png
-      mask_prostate/NNNN.png                      # zero masks
-      mask_target1/NNNN.png                       # zero masks
+      mask_prostate/NNNN.png                      # zero masks, or GT from annotation_dir
+      mask_target1/NNNN.png                       # zero masks, or GT from annotation_dir
   predictions/
     <case_id>/
       prostate_prob.npy                           # (num_slices, H, W) float32
@@ -145,7 +168,7 @@ Self-contained single file. Structure:
 - Threshold slider at the top: flips every slice card between precomputed target-threshold variants in the browser. No rerun needed.
 - Slice grid: one card per slice. Each card carries one embedded overlay per swept target threshold; the slider toggles which is visible.
 - Yellow overlay = prostate mask (≥ `prostate_threshold`), red overlay = target mask (≥ slider-selected threshold).
-- Green/cyan contour overlays (aligned_v2 flow only): drawn as a 1-px outline when GT masks exist in `mask_prostate/` / `mask_target1/`. Green = GT prostate, cyan = GT target. Hide/show with the **show ground truth** checkbox next to the slider.
+- Green/cyan contour overlays (aligned_v2 flow, or DICOM flow with `annotation_dir`): drawn as a 1-px outline when GT masks exist in `mask_prostate/` / `mask_target1/`. Green = GT prostate, cyan = GT target. Hide/show with the **show ground truth** checkbox next to the slider.
 - Card border colour: red if target is detected at the current slider value, yellow if only prostate is detected, plain otherwise. The border updates live as the slider moves.
 
 ## Aligned Data (no DICOM)
@@ -177,9 +200,13 @@ Key differences vs the DICOM flow:
 
 - The sibling repo is missing or not importable and the `sys.path` fallback did not find it. Install it editable.
 
-`RuntimeError: DICOM preprocessing failed for <zip>`
+`RuntimeError: DICOM preprocessing failed for <zip> (no DICOMDIR or no axial T2 series; ...)`
 
-- `tcia-handler` could not classify the series. The most common cause is `No T2 series found` in the log — the zip does not contain a recognisable T2 series. Inspect the zip contents or extend `dicom_mapper.io.vendor.classify_series`.
+- `dicom_mapper` found no DICOMDIR, or no usable T2. The reference T2 must be an **axial, non-diffusion** series (`dicom_mapper.io.vendor.classify_series`); a zip with only sagittal/coronal T2 fails that case on purpose rather than feeding the axial-trained model the wrong plane. The log shows `No T2 series found` and names the planes of the T2 series that were skipped. Inspect the zip contents.
+
+`ValueError` / `FileNotFoundError` from `dicom_mapper.io.annotations`
+
+- The annotation broke its contract (see `load_case_masks`); the message names the file and segment. Single case: raised. Batch: a failed row. A missing `annotations_dir/<zip stem>/` stops the batch before any case runs.
 
 `ValueError: resolved_config_path is required when checkpoint_path points to a .pt file ...`
 
