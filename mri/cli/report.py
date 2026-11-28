@@ -70,11 +70,11 @@ def _load_case_arrays(predictions_dir: Path, postprocessed_dir: Path, case_id: s
 def _read_voxel_spacing(predictions_dir: Path, postprocessed_dir: Path, case_id: str):
     """Read (z, y, x) voxel spacing in mm from case metadata, or ``None``.
 
-    ``voxel_spacing_mm`` is the canonical key across the pipeline. It must be
-    persisted into the case ``meta.json`` upstream, at the dicom_mapper
-    resampling step that owns spacing (the PNG-based training data does not
-    otherwise carry it). Until it is, this returns ``None`` and the report
-    omits millimetre size/volume with an explicit note rather than guessing.
+    ``voxel_spacing_mm`` is the canonical key across the pipeline, already
+    expressed on the prediction grid by ``dump_predictions``. Cases whose
+    dataset metadata carries no spacing have no key; then this returns
+    ``None`` and the report omits millimetre size/volume with an explicit
+    note rather than guessing.
     """
     for meta_path in (
         predictions_dir / case_id / "meta.json",
