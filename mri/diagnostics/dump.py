@@ -13,7 +13,7 @@ from __future__ import annotations
 import json
 import warnings
 from pathlib import Path
-from typing import Any, Dict, Iterable, Mapping
+from typing import Any, Dict, Iterable, Mapping, Sequence
 
 import numpy as np
 import torch
@@ -30,6 +30,43 @@ def _coerce_meta_list(metas: Any) -> list[dict]:
     return list(metas)
 
 
+def _check_native_geometry(
+    native_spacing_by_case: Mapping[str, Sequence[float]],
+    native_shape_by_case: Mapping[str, Sequence[int]],
+) -> None:
+    """Contract: every case with native spacing also has its native in-plane shape.
+
+    Spacing alone cannot be expressed on the prediction grid, so passing it
+    through unscaled would silently report wrong millimetre sizes.
+    """
+    for case_id, spacing in native_spacing_by_case.items():
+        if len(spacing) != 3:
+            raise ValueError(
+                f"native spacing for case {case_id} must be (z, y, x) mm, got {list(spacing)}"
+            )
+        shape = native_shape_by_case.get(case_id)
+        if shape is None:
+            raise ValueError(
+                f"case {case_id} has native spacing but no native in-plane shape; "
+                "both are needed to express spacing on the prediction grid"
+            )
+        if len(shape) != 2 or min(int(n) for n in shape) <= 0:
+            raise ValueError(
+                f"native in-plane shape for case {case_id} must be (H, W) > 0, got {list(shape)}"
+            )
+
+
+def _spacing_on_prediction_grid(
+    native_spacing: Sequence[float],
+    native_shape: Sequence[int],
+    prediction_shape: Sequence[int],
+) -> list[float]:
+    """(z, y, x) mm per voxel of the prediction grid: in-plane scaled by native / prediction size."""
+    z, y, x = (float(v) for v in native_spacing)
+    (native_h, native_w), (pred_h, pred_w) = native_shape, prediction_shape
+    return [z, y * native_h / pred_h, x * native_w / pred_w]
+
+
 def dump_predictions(
     *,
     model: torch.nn.Module,
@@ -40,7 +77,8 @@ def dump_predictions(
     force: bool = False,
     lesion_threshold: float | None = None,
     gland_threshold: float | None = None,
-    voxel_spacing_by_case: Mapping[str, Any] | None = None,
+    native_spacing_by_case: Mapping[str, Sequence[float]] | None = None,
+    native_shape_by_case: Mapping[str, Sequence[int]] | None = None,
 ) -> Dict[str, Any]:
     """Run inference and write per-case artifacts under ``output_dir/<case_id>/``.
 
@@ -48,7 +86,8 @@ def dump_predictions(
       - ``prob.npz``     keys: ``gland`` (Z,H,W float32), ``lesion`` (Z,H,W float32)
       - ``gt.npz``       keys: ``gland`` (Z,H,W uint8),   ``lesion`` (Z,H,W uint8)
       - ``meta.json``    fields: case_id, class_label, spatial_shape, num_slices,
-                                 predicted_slices, lesion_threshold, gland_threshold
+                                 predicted_slices, lesion_threshold, gland_threshold,
+                                 and ``voxel_spacing_mm`` when native spacing is given
 
     Args:
       num_slices_per_case: mapping of case_id -> total Z, used to allocate buffers.
@@ -56,11 +95,20 @@ def dump_predictions(
       force: when True, ignore any pre-existing ``prob.npz`` and re-dump.
       lesion_threshold, gland_threshold: when provided, persisted into each
         case's ``meta.json`` so downstream consumers know the operating point.
-      voxel_spacing_by_case: optional mapping case_id -> (z, y, x) spacing in
-        mm; when a case has an entry it is persisted as ``voxel_spacing_mm``
-        in that case's ``meta.json`` so the report / DICOM-SR can render real
-        millimetre sizes. Absent cases simply omit the field.
+      native_spacing_by_case: optional mapping case_id -> (z, y, x) spacing in
+        mm of the case's native T2 grid. A case with an entry gets
+        ``voxel_spacing_mm`` in its ``meta.json``, expressed on the prediction
+        grid (in-plane scaled by native / prediction size, z unchanged), so
+        the report / DICOM-SR can render real millimetre sizes. Absent cases
+        simply omit the field.
+      native_shape_by_case: mapping case_id -> native in-plane (H, W). Required
+        for every case in ``native_spacing_by_case``; a missing entry raises
+        ``ValueError`` before any inference runs.
     """
+    native_spacing_by_case = native_spacing_by_case or {}
+    native_shape_by_case = native_shape_by_case or {}
+    _check_native_geometry(native_spacing_by_case, native_shape_by_case)
+
     output_dir.mkdir(parents=True, exist_ok=True)
 
     # First pass: identify cases with an already-cached prob.npz.
@@ -177,9 +225,12 @@ def dump_predictions(
             "lesion_threshold": lesion_threshold,
             "gland_threshold": gland_threshold,
         }
-        spacing = (voxel_spacing_by_case or {}).get(case_id)
-        if spacing is not None:
-            meta_doc["voxel_spacing_mm"] = list(spacing)
+        if case_id in native_spacing_by_case:
+            meta_doc["voxel_spacing_mm"] = _spacing_on_prediction_grid(
+                native_spacing_by_case[case_id],
+                native_shape_by_case[case_id],
+                spatial_shape,
+            )
         (case_dir / "meta.json").write_text(json.dumps(meta_doc, indent=2))
         cases_written += 1
 

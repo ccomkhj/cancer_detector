@@ -12,7 +12,7 @@ import json
 import warnings
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Dict, Sequence
+from typing import Any, Dict, Iterable, Sequence
 
 import numpy as np
 import torch
@@ -110,6 +110,41 @@ def _build_model_and_dataloader(cfg: Dict[str, Any], split: str):
     return loader, num_slices_per_case
 
 
+def _native_geometry_by_case(
+    metadata_path: str | Path, case_ids: Iterable[str],
+) -> tuple[dict[str, list[float]], dict[str, tuple[int, int]]]:
+    """Native T2 grid geometry for the cases whose metadata carries spacing.
+
+    Returns ``(native_spacing_by_case, native_shape_by_case)`` for
+    ``dump_predictions``: ``voxel_spacing_mm`` from each case's ``metadata.json``
+    entry and the in-plane (H, W) of the case's first T2 PNG (header only).
+    Cases without spacing are absent from both, so their mm sizes stay omitted.
+    Raises when a case is missing from the metadata or a case with spacing has
+    no T2 PNG.
+    """
+    from PIL import Image
+    from mri.data.metadata import load_metadata
+
+    meta = load_metadata(metadata_path)
+    spacing_by_case: dict[str, list[float]] = {}
+    shape_by_case: dict[str, tuple[int, int]] = {}
+    for case_id in case_ids:
+        spacing = meta.cases[case_id].get("voxel_spacing_mm")
+        if spacing is None:
+            continue
+        t2_pngs = sorted((meta.path.parent / case_id / "t2").glob("*.png"))
+        if not t2_pngs:
+            raise FileNotFoundError(
+                f"case {case_id} has voxel_spacing_mm but no T2 PNG under "
+                f"{meta.path.parent / case_id / 't2'}"
+            )
+        with Image.open(t2_pngs[0]) as img:
+            width, height = img.size
+        spacing_by_case[case_id] = list(spacing)
+        shape_by_case[case_id] = (height, width)
+    return spacing_by_case, shape_by_case
+
+
 def _resolve_lesion_threshold(cfg: Dict[str, Any]) -> float:
     metrics_cfg = cfg.get("metrics", {}) or {}
     threshold = metrics_cfg.get("segmentation_threshold")
@@ -162,6 +197,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     loader, num_slices_per_case = _build_model_and_dataloader(cfg, args.split)
     model = _create_segmentation_model(cfg["model"]["name"], **(cfg["model"].get("params") or {}))
     _load_checkpoint(model, paths.checkpoint, device)
+    native_spacing_by_case, native_shape_by_case = _native_geometry_by_case(
+        cfg["data"]["metadata"], num_slices_per_case,
+    )
 
     dump_summary = dump_predictions(
         model=model,
@@ -172,6 +210,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         force=args.force,
         lesion_threshold=lesion_threshold,
         gland_threshold=gland_threshold,
+        native_spacing_by_case=native_spacing_by_case,
+        native_shape_by_case=native_shape_by_case,
     )
     print(f"[diagnose] dump: {dump_summary}")
     failed_case_ids = set(dump_summary.get("cases_failed_inference", []))

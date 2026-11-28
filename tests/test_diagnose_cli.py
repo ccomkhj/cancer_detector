@@ -92,26 +92,46 @@ class _StubModel(torch.nn.Module):
         return out
 
 
-def test_diagnose_main_end_to_end(tmp_path: Path) -> None:
+def _seed_run_dir(tmp_path: Path, metadata_path: Path) -> Path:
     run_dir = tmp_path / "run"
     run_dir.mkdir()
     (run_dir / "model_best.pt").write_bytes(b"")
     (run_dir / "resolved_config.yaml").write_text(
         "task:\n  name: segmentation\n"
         "metrics:\n  segmentation_threshold: 0.5\n"
-        "data:\n  metadata: dummy\n  split_file: dummy\n  num_workers: 0\n  stack_depth: 5\n"
+        f"data:\n  metadata: {metadata_path}\n  split_file: dummy\n  num_workers: 0\n  stack_depth: 5\n"
         "model:\n  name: simple_unet\n  params: {}\n"
         "inference:\n  batch_size: 1\n  device: cpu\n"
     )
+    return run_dir
 
+
+def _seed_metadata(data_root: Path, cases: dict) -> Path:
+    """Write an aligned_v2 ``metadata.json`` with the given ``cases`` block."""
+    import json
+    data_root.mkdir(parents=True, exist_ok=True)
+    path = data_root / "metadata.json"
+    path.write_text(json.dumps({"cases": cases, "samples": []}))
+    return path
+
+
+def _run_main(run_dir: Path) -> int:
     def fake_build(cfg, split):
-        cases = {"case_00": 3, "case_01": 3}
-        return _stub_dataloader_factory(), cases
+        return _stub_dataloader_factory(), {"case_00": 3, "case_01": 3}
 
     with patch.object(diagnose, "_build_model_and_dataloader", fake_build), \
          patch.object(diagnose, "_load_checkpoint", lambda model, path, device: None), \
          patch.object(diagnose, "_create_segmentation_model", lambda name, **params: _StubModel()):
-        rc = diagnose.main([str(run_dir), "--split", "val"])
+        return diagnose.main([str(run_dir), "--split", "val"])
+
+
+def test_diagnose_main_end_to_end(tmp_path: Path) -> None:
+    metadata_path = _seed_metadata(
+        tmp_path / "data", {"case_00": {"num_slices": 3}, "case_01": {"num_slices": 3}},
+    )
+    run_dir = _seed_run_dir(tmp_path, metadata_path)
+
+    rc = _run_main(run_dir)
 
     assert rc == 0
     diag = run_dir / "diagnostic"
@@ -139,3 +159,29 @@ def test_diagnose_main_end_to_end(tmp_path: Path) -> None:
     assert "case_01" in html  # surfaced via audit queue (class_mask_inconsistent)
     # No failures with the stub model.
     assert "case(s) skipped" not in html
+
+
+def test_diagnose_main_persists_spacing_rescaled_to_prediction_grid(tmp_path: Path) -> None:
+    """Metadata spacing describes the native T2 grid (read from the first T2 PNG);
+    the dump expresses it on the 8x8 prediction grid. A case without spacing omits it."""
+    import json
+    from PIL import Image
+
+    data_root = tmp_path / "data"
+    metadata_path = _seed_metadata(data_root, {
+        "case_00": {"num_slices": 3, "voxel_spacing_mm": [3.0, 0.5, 0.25]},
+        "case_01": {"num_slices": 3},
+    })
+    t2_dir = data_root / "case_00" / "t2"
+    t2_dir.mkdir(parents=True)
+    for i in range(3):
+        Image.new("L", (32, 16)).save(t2_dir / f"{i:04d}.png")  # W=32, H=16
+    run_dir = _seed_run_dir(tmp_path, metadata_path)
+
+    assert _run_main(run_dir) == 0
+
+    predictions = run_dir / "diagnostic" / "predictions"
+    meta_00 = json.loads((predictions / "case_00" / "meta.json").read_text())
+    assert meta_00["voxel_spacing_mm"] == [3.0, 1.0, 1.0]
+    meta_01 = json.loads((predictions / "case_01" / "meta.json").read_text())
+    assert "voxel_spacing_mm" not in meta_01

@@ -207,7 +207,9 @@ def test_dump_persists_voxel_spacing_when_provided(tmp_path: Path) -> None:
         model=model, dataloader=loader, device=torch.device("cpu"),
         output_dir=out_dir,
         num_slices_per_case={"case_00": 2, "case_01": 2},
-        voxel_spacing_by_case={"case_00": [3.0, 0.5, 0.5]},  # only case_00 has it
+        # only case_00 has it; native grid == prediction grid (8x8) -> unscaled
+        native_spacing_by_case={"case_00": [3.0, 0.5, 0.5]},
+        native_shape_by_case={"case_00": (8, 8)},
     )
 
     meta_00 = json.loads((out_dir / "case_00" / "meta.json").read_text())
@@ -215,6 +217,38 @@ def test_dump_persists_voxel_spacing_when_provided(tmp_path: Path) -> None:
     # A case without an entry simply omits the field.
     meta_01 = json.loads((out_dir / "case_01" / "meta.json").read_text())
     assert "voxel_spacing_mm" not in meta_01
+
+
+def test_dump_rescales_spacing_to_prediction_grid(tmp_path: Path) -> None:
+    """Native (16, 32) onto an 8x8 prediction grid: y spacing x2, x spacing x4, z unchanged."""
+    out_dir = tmp_path / "predictions"
+    loader = _stub_dataloader(num_cases=1, slices_per_case=2)
+
+    dump_predictions(
+        model=_StubModel(), dataloader=loader, device=torch.device("cpu"),
+        output_dir=out_dir,
+        num_slices_per_case={"case_00": 2},
+        native_spacing_by_case={"case_00": [3.0, 0.5, 0.25]},
+        native_shape_by_case={"case_00": (16, 32)},
+    )
+
+    meta = json.loads((out_dir / "case_00" / "meta.json").read_text())
+    assert meta["voxel_spacing_mm"] == [3.0, 1.0, 1.0]
+
+
+def test_dump_rejects_spacing_without_native_shape(tmp_path: Path) -> None:
+    out_dir = tmp_path / "predictions"
+    loader = _stub_dataloader(num_cases=1, slices_per_case=2)
+
+    with pytest.raises(ValueError, match="case_00.*native in-plane shape"):
+        dump_predictions(
+            model=_StubModel(), dataloader=loader, device=torch.device("cpu"),
+            output_dir=out_dir,
+            num_slices_per_case={"case_00": 2},
+            native_spacing_by_case={"case_00": [3.0, 0.5, 0.5]},
+        )
+    # Contract checked before any inference / artifact write.
+    assert not (out_dir / "case_00").exists()
 
 
 def test_dump_isolates_inference_failure(tmp_path: Path) -> None:
